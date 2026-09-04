@@ -470,7 +470,7 @@
   .tp-lang-btn.active { background: var(--accent); color: #fff; }
   .tp-translation { font-size: 17px; line-height: 1.5; min-height: 26px; margin: 12px 0 14px; }
   .tp-translation.loading { color: var(--muted); font-style: italic; }
-  .tp-translation.error { color: #C1554F; }
+  .tp-translation.error { color: #C1554F; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
   .btn-wide {
     width: 100%; padding: 13px; border: none; border-radius: 13px;
     font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer;
@@ -523,6 +523,7 @@
     display: flex; align-items: flex-start; gap: 6px;
   }
   .note-acc-text { flex: 1; min-width: 0; word-break: break-word; }
+  .note-acc-text.error { color: #C1554F; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
   .btn-block { display: flex; width: 100%; justify-content: center; margin-bottom: 9px; }
   /* Действие, а не заглушка: серый .btn-outline читается как выключенная кнопка. */
   .btn-accent { color: var(--accent); border-color: var(--accent); }
@@ -3868,18 +3869,35 @@ async function openPanel(text, showOriginal, selectionInfo) {
   await translateText(text);
 }
 
+// Неофициальный переводчик изредка спотыкается на одном запросе — особенно
+// заметно в мобильных сетях — и тут же отваливался с «не удалось». Прежде
+// чем сдаться, пробуем ещё дважды с растущей паузой: пустой или битый ответ
+// (data[0] бывает и таким при перегрузке) считаем той же временной ошибкой.
+async function translateRaw(text, sl, tl) {
+  const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' + sl +
+    '&tl=' + tl + '&dt=t&q=' + encodeURIComponent(text);
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, 400 * attempt));
+    try {
+      const res = await fetch(url);
+      if (!res.ok) { lastErr = new Error('http ' + res.status); continue; }
+      const data = await res.json();
+      const translated = data && data[0] ? data[0].map(x => x[0]).join('') : '';
+      if (!translated) { lastErr = new Error('empty response'); continue; }
+      return translated;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
+
 // Просто перевести строку — без привязки к панели перевода. Нужен заметкам:
 // у старых записей и у поставленных маркером перевода нет, он подгружается,
 // когда аккордеон «Перевод» раскрывают впервые.
 async function fetchTranslation(text, sl, tl) {
   const key = text.toLowerCase() + '|' + sl + '|' + tl;
   if (translateCache[key]) return translateCache[key];
-  const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' + sl +
-    '&tl=' + tl + '&dt=t&q=' + encodeURIComponent(text);
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('bad status');
-  const data = await res.json();
-  const translated = data[0].map(x => x[0]).join('');
+  const translated = await translateRaw(text, sl, tl);
   translateCache[key] = translated;
   saveTranslateCache();
   return translated;
@@ -3888,8 +3906,10 @@ async function fetchTranslation(text, sl, tl) {
 // Дозагрузка перевода для заметки: перевести, показать и запомнить в самой
 // заметке — чтобы в следующий раз он был на месте и попал в экспорт.
 async function lazyTranslateNote(nt, book, outEl) {
-  if (nt.translation) { outEl.textContent = nt.translation; return; }
+  if (nt.translation) { outEl.textContent = nt.translation; outEl.classList.remove('error'); outEl.onclick = null; return; }
   outEl.textContent = 'Переводим…';
+  outEl.classList.remove('error');
+  outEl.onclick = null;
   try {
     const sl = SOURCE_LANGS.some(l => l.code === book.sourceLang) ? book.sourceLang : sourceLang;
     const t = await fetchTranslation(nt.text, sl, targetLang);
@@ -3911,8 +3931,11 @@ async function lazyTranslateNote(nt, book, outEl) {
       const inMemory = (currentBook.notes || []).find(n => n.id === nt.id);
       if (inMemory) inMemory.translation = t;
     }
-  } catch {
-    outEl.textContent = 'Не удалось перевести — проверь связь и раскрой ещё раз';
+  } catch (e) {
+    console.warn('перевод заметки не удался', e);
+    outEl.textContent = 'Не удалось перевести — нажми, чтобы попробовать ещё раз';
+    outEl.classList.add('error');
+    outEl.onclick = () => lazyTranslateNote(nt, book, outEl);
   }
 }
 
@@ -3923,29 +3946,28 @@ async function translateText(text) {
   if (translateCache[key]) {
     tEl.textContent = translateCache[key];
     tEl.className = 'tp-translation';
+    tEl.onclick = null;
     return;
   }
 
   tEl.textContent = 'Переводим…';
   tEl.className = 'tp-translation loading';
+  tEl.onclick = null;
 
   const myToken = ++requestToken;
   try {
-    const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' + sourceLang +
-      '&tl=' + targetLang + '&dt=t&q=' + encodeURIComponent(text);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error('bad status');
-    const data = await res.json();
-    const translated = data[0].map(x => x[0]).join('');
+    const translated = await translateRaw(text, sourceLang, targetLang);
     if (myToken !== requestToken) return; // уже тапнули другое слово или сменили язык
     translateCache[key] = translated;
     saveTranslateCache();
     tEl.textContent = translated;
     tEl.className = 'tp-translation';
-  } catch {
+  } catch (e) {
     if (myToken !== requestToken) return;
-    tEl.textContent = 'Не удалось перевести — проверь связь и попробуй ещё раз';
+    console.warn('перевод не удался', e);
+    tEl.textContent = 'Не удалось перевести — нажми, чтобы попробовать ещё раз';
     tEl.className = 'tp-translation error';
+    tEl.onclick = () => translateText(text);
   }
 }
 
