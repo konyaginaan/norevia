@@ -469,6 +469,8 @@
   }
   .tp-lang-btn.active { background: var(--accent); color: #fff; }
   .tp-translation { font-size: 17px; line-height: 1.5; min-height: 26px; margin: 12px 0 14px; }
+  .tp-note { font-size: 13px; line-height: 1.45; color: var(--muted); margin: -6px 0 14px; }
+  .tp-note:empty { display: none; }
   .tp-translation.loading { color: var(--muted); font-style: italic; }
   .tp-translation.error { color: #C1554F; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
   .btn-wide {
@@ -748,6 +750,7 @@
     <div class="tp-langs" id="tpTargetLangs"></div>
   </div>
   <div class="tp-translation" id="tpTranslation"></div>
+  <div class="tp-note" id="tpNote"></div>
   <button class="btn-wide" id="tpSave"></button>
 </div>
 
@@ -1020,7 +1023,14 @@ const idbUpdateBook = (id, patch) => idbTx('readwrite', store => {
 function stripExt(name) { return String(name || '').replace(/\.(pdf|epub)$/i, '').trim(); }
 
 const translateCache = JSON.parse(localStorage.getItem(STORAGE_CACHE) || '{}');
-function saveTranslateCache() { localStorage.setItem(STORAGE_CACHE, JSON.stringify(translateCache)); }
+function saveTranslateCache() {
+  // Ответы нейросети привязаны к предложению и копятся быстрее словарных —
+  // держим последние 500, чтобы не упереться в квоту localStorage.
+  const ai = Object.keys(translateCache).filter(k => k.startsWith('ai|'));
+  ai.slice(0, Math.max(0, ai.length - 500)).forEach(k => delete translateCache[k]);
+  try { localStorage.setItem(STORAGE_CACHE, JSON.stringify(translateCache)); }
+  catch (e) { console.warn('кэш переводов не сохранился', e); }
+}
 
 let savedWords = JSON.parse(localStorage.getItem(STORAGE_SAVED) || '[]');
 function persistSavedWords() {
@@ -3438,7 +3448,7 @@ document.getElementById('pdfContainer').addEventListener('click', e => {
           const range = rangeFromOffsets(map, word.start, word.end);
           if (range) renderSelectionPreview(map, range);
         }
-        openPanel(word.word, true);
+        openPanel(word.word, true, null, sentenceAround(map, word.start, word.end));
         return;
       }
     }
@@ -3852,12 +3862,14 @@ let currentText = null;
 let panelIsWord = false; // тап по одному слову → «Сохранить слово», выделение фразы/абзаца → «Сохранить в заметки»
 let panelSelectionInfo = null; // {map, start, end} — для выделения, чтобы заметку можно было подсветить на странице
 let requestToken = 0;
+let panelContext = ''; // предложение вокруг переводимого
 
 // showOriginal — только для тапа по одному слову: сам оригинал уже виден
 // прямо на странице (для выделения — как подсветка, для обычного слова —
 // нет), так что дублировать длинный выделенный отрывок в шторке незачем.
-async function openPanel(text, showOriginal, selectionInfo) {
+async function openPanel(text, showOriginal, selectionInfo, context) {
   currentText = text;
+  panelContext = context || (selectionInfo ? sentenceAround(selectionInfo.map, selectionInfo.start, selectionInfo.end) : '');
   panelIsWord = !!showOriginal;
   panelSelectionInfo = selectionInfo || null;
   const wordEl = document.getElementById('tpWord');
@@ -3891,16 +3903,69 @@ async function translateRaw(text, sl, tl) {
   throw lastErr;
 }
 
+// ── перевод нейросетью ──
+// Идёт через наш сервер: ключ модели нельзя класть в публичную страницу.
+// Основной путь — нейросеть, Google — запасной (вне Telegram, без связи с
+// сервером, при исчерпанном лимите).
+let llmOff = false; // сервер сказал «не настроено» или «лимит» — не стучимся зря
+
+async function llmTranslate(text, sl, tl, context, kind) {
+  if (llmOff || !tg || !tg.initData || text.length > 2000) return null;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 12000);
+  try {
+    const r = await serverFetch('/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, context, from: sl, to: tl, kind }),
+      signal: abort.signal,
+    });
+    if (r.status === 503 || r.status === 429) llmOff = true;
+    if (!r.ok) throw new Error('http ' + r.status);
+    const data = await r.json();
+    return data.translation ? data : null;
+  } catch (e) {
+    console.warn('перевод нейросетью не удался', e);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Возвращает { t: перевод, note: пояснение, by: кто переводил }.
+async function translateSmart(text, sl, tl, context = '', kind = 'phrase') {
+  const aiKey = ['ai', kind, sl, tl, text, context].join('|');
+  if (translateCache[aiKey]) return translateCache[aiKey];
+  const ai = await llmTranslate(text, sl, tl, context, kind);
+  if (ai) {
+    const result = { t: ai.translation, note: ai.note || '', by: 'Claude' };
+    translateCache[aiKey] = result;
+    saveTranslateCache();
+    return result;
+  }
+  const key = text.toLowerCase() + '|' + sl + '|' + tl;
+  if (!translateCache[key]) {
+    translateCache[key] = await translateRaw(text, sl, tl);
+    saveTranslateCache();
+  }
+  return { t: translateCache[key], note: '', by: 'Google' };
+}
+
+// Предложение вокруг слова — по нему модель выбирает значение. Греческий
+// вопросительный знак — это «;», а «·» — точка с запятой.
+function sentenceAround(map, start, end) {
+  const text = map.text, END = /[.!?;\u037E\u0387\u00B7…\n]/;
+  let a = start, b = end;
+  while (a > 0 && start - a < 250 && !END.test(text[a - 1])) a--;
+  while (b < text.length && b - end < 250 && !END.test(text[b])) b++;
+  return text.slice(a, b + 1).trim();
+}
+
 // Просто перевести строку — без привязки к панели перевода. Нужен заметкам:
 // у старых записей и у поставленных маркером перевода нет, он подгружается,
 // когда аккордеон «Перевод» раскрывают впервые.
 async function fetchTranslation(text, sl, tl) {
-  const key = text.toLowerCase() + '|' + sl + '|' + tl;
-  if (translateCache[key]) return translateCache[key];
-  const translated = await translateRaw(text, sl, tl);
-  translateCache[key] = translated;
-  saveTranslateCache();
-  return translated;
+  return (await translateSmart(text, sl, tl)).t;
 }
 
 // Дозагрузка перевода для заметки: перевести, показать и запомнить в самой
@@ -3940,28 +4005,21 @@ async function lazyTranslateNote(nt, book, outEl) {
 }
 
 async function translateText(text) {
-  const key = text.toLowerCase() + '|' + sourceLang + '|' + targetLang;
   const tEl = document.getElementById('tpTranslation');
-
-  if (translateCache[key]) {
-    tEl.textContent = translateCache[key];
-    tEl.className = 'tp-translation';
-    tEl.onclick = null;
-    return;
-  }
+  const noteEl = document.getElementById('tpNote');
 
   tEl.textContent = 'Переводим…';
   tEl.className = 'tp-translation loading';
   tEl.onclick = null;
+  noteEl.textContent = '';
 
   const myToken = ++requestToken;
   try {
-    const translated = await translateRaw(text, sourceLang, targetLang);
+    const r = await translateSmart(text, sourceLang, targetLang, panelContext, panelIsWord ? 'word' : 'phrase');
     if (myToken !== requestToken) return; // уже тапнули другое слово или сменили язык
-    translateCache[key] = translated;
-    saveTranslateCache();
-    tEl.textContent = translated;
+    tEl.textContent = r.t;
     tEl.className = 'tp-translation';
+    noteEl.textContent = [r.note, r.by].filter(Boolean).join(' · ');
   } catch (e) {
     if (myToken !== requestToken) return;
     console.warn('перевод не удался', e);
